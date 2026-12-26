@@ -1,0 +1,141 @@
+// SUPERSEDED BY `firestore.rules.merged` (reconstructed verbatim from all 378 lines of the
+// Parent App's actual `firestore.rules` screenshots). Kept for historical reference only.
+// Target Firebase Project: gen-lang-client-0213029068
+// Target Firestore Database: ai-studio-android-mydream-16f8c60f-23b4-404b-be0e-08d2285f8d87
+//
+// Merge ONLY the `isChildToken`, `isNonChildUser`, `hasActiveChildSession`,
+// `isLinkedChildDevice`, and `isValidChildStatusUpdate` helpers, the child-only `||`
+// clauses, and the server-only `_child_sessions` / `_pairing_rate_limits` blocks into
+// your Parent App's existing `firestore.rules` so the Parent App's access stays intact.
+//
+// Note: Firebase Admin SDK (used inside the `claimPairingCode` and `unlinkDevice` Cloud
+// Functions) bypasses Firestore Security Rules automatically, and `exists()`/`get()`
+// inside these rules also evaluate directly without exposing `_child_sessions` to clients.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isChildToken() {
+      return isSignedIn()
+        && 'role' in request.auth.token
+        && request.auth.token.role == 'child';
+    }
+
+    // Safe for Parent Google Sign-In tokens that do NOT carry a custom `role` claim
+    // (accessing `request.auth.token.role` directly without `in` throws a rules error).
+    function isNonChildUser() {
+      return isSignedIn() && !isChildToken();
+    }
+
+    // Verifies the token's active pairing session so old Custom Tokens / 1-hour ID tokens
+    // cannot read or update after unlink or immediate re-pairing with the same parent.
+    // Because Parent App branches are evaluated first with `||`, Parent requests incur
+    // zero extra reads from this helper.
+    function hasActiveChildSession(deviceId) {
+      let sessionPath = /databases/$(database)/documents/_child_sessions/$(deviceId);
+      return 'linkSessionId' in request.auth.token
+        && request.auth.token.linkSessionId is string
+        && exists(sessionPath)
+        && get(sessionPath).data.activeSessionId == request.auth.token.linkSessionId
+        && get(sessionPath).data.parentUid == request.auth.token.parentUid;
+    }
+
+    function isLinkedChildDevice(deviceId) {
+      return isChildToken()
+        && 'deviceId' in request.auth.token
+        && request.auth.token.deviceId == deviceId
+        && 'parentUid' in request.auth.token
+        && resource != null
+        && 'parentUid' in resource.data
+        && resource.data.parentUid == request.auth.token.parentUid
+        && hasActiveChildSession(deviceId);
+    }
+
+    function isValidChildStatusUpdate() {
+      let allowedKeys = [
+        'status',
+        'batteryPercent',
+        'charging',
+        'networkLabel',
+        'protectionLabel',
+        'manufacturer',
+        'model',
+        'androidVersion',
+        'wifiStatus',
+        'mobileNetwork',
+        'internetStatus',
+        'lastSeenLabel',
+        'updatedAt'
+      ];
+      let d = request.resource.data;
+      return d.diff(resource.data).affectedKeys().hasOnly(allowedKeys)
+        && d.parentUid == resource.data.parentUid
+        && (!('createdAt' in resource.data) || d.createdAt == resource.data.createdAt)
+        && (!('automaticTrackingEnabled' in resource.data) || d.automaticTrackingEnabled == resource.data.automaticTrackingEnabled)
+        && (!('trackingIntervalMinutes' in resource.data) || d.trackingIntervalMinutes == resource.data.trackingIntervalMinutes)
+        && (!('unreadAlertCount' in resource.data) || d.unreadAlertCount == resource.data.unreadAlertCount)
+        // `status` is strictly presence/connectivity (ONLINE/OFFLINE); unlink deletes the document.
+        && (!('status' in d) || d.status in ['ONLINE', 'OFFLINE'])
+        && (!('batteryPercent' in d) || (d.batteryPercent is int && d.batteryPercent >= 0 && d.batteryPercent <= 100))
+        && (!('charging' in d) || d.charging is bool)
+        && (!('networkLabel' in d) || (d.networkLabel is string && d.networkLabel.size() <= 40))
+        && (!('protectionLabel' in d) || (d.protectionLabel is string && d.protectionLabel.size() <= 80))
+        && (!('manufacturer' in d) || (d.manufacturer is string && d.manufacturer.size() <= 80))
+        && (!('model' in d) || (d.model is string && d.model.size() <= 80))
+        && (!('androidVersion' in d) || (d.androidVersion is string && d.androidVersion.size() <= 40))
+        && (!('wifiStatus' in d) || (d.wifiStatus is string && d.wifiStatus.size() <= 40))
+        && (!('mobileNetwork' in d) || (d.mobileNetwork is string && d.mobileNetwork.size() <= 40))
+        && (!('internetStatus' in d) || (d.internetStatus is string && d.internetStatus.size() <= 40))
+        && (!('lastSeenLabel' in d) || (d.lastSeenLabel is string && d.lastSeenLabel.size() <= 80))
+        && (!('updatedAt' in d) || (d.updatedAt is timestamp && d.updatedAt == request.time));
+    }
+
+    match /devices/{deviceId} {
+      // Keep your Parent App's existing condition (example: `isNonChildUser() && resource.data.parentUid == request.auth.uid`)
+      // and combine it with the Child App condition using `||`:
+      allow get: if (/* EXISTING_PARENT_GET_RULE */ isNonChildUser() && resource.data.parentUid == request.auth.uid)
+        || isLinkedChildDevice(deviceId);
+
+      // Child devices can NEVER list all devices.
+      allow list: if /* EXISTING_PARENT_LIST_RULE */ isNonChildUser() && resource.data.parentUid == request.auth.uid;
+
+      // Child devices can NEVER create device documents directly; `claimPairingCode` creates them via Admin SDK.
+      allow create: if /* EXISTING_PARENT_CREATE_RULE */ isNonChildUser() && request.resource.data.parentUid == request.auth.uid;
+
+      allow update: if (/* EXISTING_PARENT_UPDATE_RULE */ isNonChildUser() && resource.data.parentUid == request.auth.uid)
+        || (isLinkedChildDevice(deviceId) && isValidChildStatusUpdate());
+
+      // Child devices can NEVER delete device documents directly; `unlinkDevice` deletes
+      // them via Admin SDK after verifying parentUid, deviceId, and active linkSessionId.
+      allow delete: if /* EXISTING_PARENT_DELETE_RULE */ isNonChildUser() && resource.data.parentUid == request.auth.uid;
+    }
+
+    // Keep your Parent App's existing `pairing_codes`, `parents`, and `sessions` rules untouched
+    // until the full original rules file and exact `sessions/{sessionId}` schema are inspected.
+    // Ensure child tokens (`isChildToken()`) are NOT allowed to read/write `pairing_codes` or `parents`.
+    match /pairing_codes/{code} {
+      allow read, delete: if isNonChildUser() && resource.data.parentUid == request.auth.uid;
+      allow create: if isNonChildUser() && request.resource.data.parentUid == request.auth.uid;
+      allow update: if isNonChildUser()
+        && resource.data.parentUid == request.auth.uid
+        && request.resource.data.parentUid == request.auth.uid;
+    }
+
+    match /_child_sessions/{deviceId} {
+      allow read, write: if false;
+    }
+
+    match /_pairing_rate_limits/{key} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

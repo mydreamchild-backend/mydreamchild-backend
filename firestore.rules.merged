@@ -1,0 +1,505 @@
+// MERGED FIRESTORE SECURITY RULES — PREPARED ONLY, NOT DEPLOYED OR PUBLISHED.
+// Target Firebase Project: gen-lang-client-0213029068
+// Target Firestore Database: ai-studio-android-mydream-16f8c60f-23b4-404b-be0e-08d2285f8d87
+//
+// Reconstructed line-for-line from the Parent App's 378-line `firestore.rules` screenshots
+// with minimal additive Child App rules for:
+//   - Custom Token isolation (`isChildToken()` / `isNonChildUser()`)
+//   - Active pairing session invalidation (`_child_sessions/{deviceId}`)
+//   - Linked Child `get` + scoped telemetry/location `update` on `devices/{deviceId}`
+//   - Linked Child `get`/`list` + scoped consent/phase `update` on `sessions/{sessionId}`
+//   - Server-only deny blocks for `_child_sessions` and `_pairing_rate_limits`
+//
+// Parent App Google Sign-In permissions remain 100% intact:
+//   - `parents/{uid}`: Parent-only (Child blocked)
+//   - `pairing_codes/{code}`: Parent-only (Child blocked; claimed via Admin SDK Cloud Function)
+//   - `devices/{deviceId}`: Parent full access; Child cannot `list`, `create`, or `delete`
+//   - `sessions/{sessionId}`: Parent full access; Child cannot `create`, `delete`, or edit ENDED sessions
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny for all unmatched paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isChildToken() {
+      return isSignedIn()
+        && 'role' in request.auth.token
+        && request.auth.token.role == 'child';
+    }
+
+    // Safe for Parent Google Sign-In tokens that do NOT carry a custom `role` claim
+    // (accessing `request.auth.token.role` directly without `in` throws a rules error).
+    function isNonChildUser() {
+      return isSignedIn() && !isChildToken();
+    }
+
+    function isOwner(uid) {
+      return isNonChildUser() && request.auth.uid == uid;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_-]+$');
+    }
+
+    function isValidPairingCode(code) {
+      return code is string && code.matches('^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() >= minLen && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || ((data[field] is int || data[field] is float) && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidIntRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isValidParent(data) {
+      return isValidId(data.parentUid)
+        && isValidString(data.displayName, 1, 80)
+        && isValidString(data.email, 0, 160)
+        && isValidString(data.roleLabel, 1, 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function parentKeys() {
+      return ['parentUid', 'displayName', 'email', 'roleLabel', 'createdAt', 'updatedAt'];
+    }
+
+    function deviceRequiredKeys() {
+      return [
+        'parentUid',
+        'name',
+        'childLabel',
+        'status',
+        'batteryPercent',
+        'charging',
+        'networkLabel',
+        'protectionLabel',
+        'manufacturer',
+        'model',
+        'androidVersion',
+        'wifiStatus',
+        'mobileNetwork',
+        'internetStatus',
+        'lastSeenLabel',
+        'automaticTrackingEnabled',
+        'trackingIntervalMinutes',
+        'unreadAlertCount',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function deviceAllowedKeys() {
+      return [
+        'parentUid',
+        'name',
+        'childLabel',
+        'status',
+        'batteryPercent',
+        'charging',
+        'networkLabel',
+        'protectionLabel',
+        'manufacturer',
+        'model',
+        'androidVersion',
+        'wifiStatus',
+        'mobileNetwork',
+        'internetStatus',
+        'lastSeenLabel',
+        'automaticTrackingEnabled',
+        'trackingIntervalMinutes',
+        'unreadAlertCount',
+        'latitude',
+        'longitude',
+        'areaLabel',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function isValidDevice(data) {
+      return isValidId(data.parentUid)
+        && isValidString(data.name, 1, 80)
+        && isValidString(data.childLabel, 0, 80)
+        && data.status in ['ONLINE', 'OFFLINE']
+        && isValidIntRange(data.batteryPercent, 0, 100)
+        && data.charging is bool
+        && isValidString(data.networkLabel, 0, 40)
+        && isValidString(data.protectionLabel, 0, 40)
+        && isValidString(data.manufacturer, 0, 60)
+        && isValidString(data.model, 0, 60)
+        && isValidString(data.androidVersion, 0, 40)
+        && isValidString(data.wifiStatus, 0, 80)
+        && isValidString(data.mobileNetwork, 0, 80)
+        && isValidString(data.internetStatus, 0, 60)
+        && isValidString(data.lastSeenLabel, 0, 60)
+        && data.automaticTrackingEnabled is bool
+        && isValidIntRange(data.trackingIntervalMinutes, 1, 1440)
+        && isValidIntRange(data.unreadAlertCount, 0, 10000)
+        && isValidOptionalNumber(data, 'latitude', -90, 90)
+        && isValidOptionalNumber(data, 'longitude', -180, 180)
+        && isValidOptionalString(data, 'areaLabel', 0, 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPairingCodeDoc(data) {
+      return isValidId(data.parentUid)
+        && data.claimed is bool
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('claimedByUid' in data) || isValidId(data.claimedByUid))
+        && (!('claimedDeviceId' in data) || isValidId(data.claimedDeviceId))
+        && (!('claimedAt' in data) || data.claimedAt is timestamp);
+    }
+
+    function sessionKeys() {
+      return [
+        'parentUid',
+        'deviceId',
+        'deviceName',
+        'type',
+        'phase',
+        'consentApproved',
+        'muted',
+        'cameraLens',
+        'elapsedSeconds',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function isValidSession(data) {
+      return isValidId(data.parentUid)
+        && isValidId(data.deviceId)
+        && isValidString(data.deviceName, 1, 80)
+        && data.type in ['CAMERA', 'SCREEN', 'AUDIO']
+        && data.phase in ['IDLE', 'REQUESTING', 'CONNECTING', 'CONNECTED', 'ENDED']
+        && data.consentApproved is bool
+        && data.muted is bool
+        && data.cameraLens in ['FRONT', 'REAR']
+        && isValidIntRange(data.elapsedSeconds, 0, 86400)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Verifies the child token's active pairing session so old Custom Tokens / 1-hour ID tokens
+    // cannot read or update after unlink or immediate re-pairing with the same parent.
+    // Because Parent App branches are evaluated first with `||`, Parent requests incur
+    // zero extra reads from this helper.
+    function hasActiveChildSession(deviceId) {
+      let sessionPath = /databases/$(database)/documents/_child_sessions/$(deviceId);
+      return 'linkSessionId' in request.auth.token
+        && request.auth.token.linkSessionId is string
+        && exists(sessionPath)
+        && get(sessionPath).data.activeSessionId == request.auth.token.linkSessionId
+        && get(sessionPath).data.parentUid == request.auth.token.parentUid;
+    }
+
+    function isLinkedChildDevice(deviceId) {
+      return isChildToken()
+        && isValidId(deviceId)
+        && 'deviceId' in request.auth.token
+        && request.auth.token.deviceId == deviceId
+        && 'parentUid' in request.auth.token
+        && resource != null
+        && existing().parentUid == request.auth.token.parentUid
+        && hasActiveChildSession(deviceId);
+    }
+
+    function isValidChildStatusUpdate() {
+      return incoming().keys().hasAll(deviceRequiredKeys())
+        && incoming().keys().hasOnly(deviceAllowedKeys())
+        && isValidDevice(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'batteryPercent',
+          'charging',
+          'networkLabel',
+          'protectionLabel',
+          'manufacturer',
+          'model',
+          'androidVersion',
+          'wifiStatus',
+          'mobileNetwork',
+          'internetStatus',
+          'lastSeenLabel',
+          'latitude',
+          'longitude',
+          'areaLabel',
+          'updatedAt'
+        ])
+        && incoming().parentUid == existing().parentUid
+        && incoming().name == existing().name
+        && incoming().childLabel == existing().childLabel
+        && incoming().createdAt == existing().createdAt
+        && incoming().automaticTrackingEnabled == existing().automaticTrackingEnabled
+        && incoming().trackingIntervalMinutes == existing().trackingIntervalMinutes
+        && incoming().unreadAlertCount == existing().unreadAlertCount
+        && incoming().updatedAt == request.time;
+    }
+
+    function isLinkedChildSession() {
+      return isChildToken()
+        && resource != null
+        && 'deviceId' in request.auth.token
+        && 'parentUid' in request.auth.token
+        && existing().deviceId == request.auth.token.deviceId
+        && existing().parentUid == request.auth.token.parentUid
+        && hasActiveChildSession(existing().deviceId);
+    }
+
+    function isValidChildSessionUpdate() {
+      return incoming().keys().hasAll(sessionKeys())
+        && incoming().keys().hasOnly(sessionKeys())
+        && isValidSession(incoming())
+        && existing().phase != 'ENDED'
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'phase',
+          'consentApproved',
+          'muted',
+          'elapsedSeconds',
+          'updatedAt'
+        ])
+        && incoming().parentUid == existing().parentUid
+        && incoming().deviceId == existing().deviceId
+        && incoming().deviceName == existing().deviceName
+        && incoming().type == existing().type
+        && incoming().cameraLens == existing().cameraLens
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+    }
+
+    // parents/{uid}: strictly owned by the signed-in parent (Child tokens blocked).
+    match /parents/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && incoming().keys().hasAll(parentKeys())
+        && incoming().keys().hasOnly(parentKeys())
+        && isValidParent(incoming())
+        && incoming().parentUid == request.auth.uid
+        && incoming().createdAt <= request.time
+        && incoming().updatedAt <= request.time;
+
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && incoming().keys().hasAll(parentKeys())
+        && incoming().keys().hasOnly(parentKeys())
+        && isValidParent(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'roleLabel', 'updatedAt'])
+        && incoming().parentUid == existing().parentUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt <= request.time;
+
+      allow delete: if isOwner(uid) && isValidId(uid);
+    }
+
+    // devices/{deviceId}: Parent full access; linked Child gets `get` + scoped telemetry/location `update`.
+    // Child can NEVER `list`, `create`, or `delete` device documents directly.
+    match /devices/{deviceId} {
+      allow get: if (isNonChildUser() && isValidId(deviceId) && existing().parentUid == request.auth.uid)
+        || isLinkedChildDevice(deviceId);
+
+      allow list: if isNonChildUser()
+        && existing().parentUid == request.auth.uid;
+
+      allow create: if isNonChildUser()
+        && isValidId(deviceId)
+        && incoming().keys().hasAll(deviceRequiredKeys())
+        && incoming().keys().hasOnly(deviceAllowedKeys())
+        && isValidDevice(incoming())
+        && incoming().parentUid == request.auth.uid
+        && incoming().createdAt <= request.time
+        && incoming().updatedAt <= request.time;
+
+      allow update: if (isNonChildUser()
+          && isValidId(deviceId)
+          && existing().parentUid == request.auth.uid
+          && incoming().keys().hasAll(deviceRequiredKeys())
+          && incoming().keys().hasOnly(deviceAllowedKeys())
+          && isValidDevice(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'childLabel',
+            'status',
+            'batteryPercent',
+            'charging',
+            'networkLabel',
+            'protectionLabel',
+            'manufacturer',
+            'model',
+            'androidVersion',
+            'wifiStatus',
+            'mobileNetwork',
+            'internetStatus',
+            'lastSeenLabel',
+            'automaticTrackingEnabled',
+            'trackingIntervalMinutes',
+            'unreadAlertCount',
+            'latitude',
+            'longitude',
+            'areaLabel',
+            'updatedAt'
+          ])
+          && incoming().parentUid == existing().parentUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt <= request.time)
+        || (isLinkedChildDevice(deviceId) && isValidChildStatusUpdate());
+
+      allow delete: if isNonChildUser()
+        && isValidId(deviceId)
+        && existing().parentUid == request.auth.uid;
+    }
+
+    // pairing_codes/{code}: Parent-only (Child tokens blocked; claimed via Admin SDK Cloud Function).
+    match /pairing_codes/{code} {
+      allow get: if isNonChildUser() && isValidPairingCode(code);
+
+      allow list: if isNonChildUser()
+        && existing().parentUid == request.auth.uid;
+
+      allow create: if isNonChildUser()
+        && isValidPairingCode(code)
+        && incoming().keys().hasAll(['parentUid', 'claimed', 'expiresAt', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['parentUid', 'claimed', 'expiresAt', 'createdAt', 'updatedAt'])
+        && isValidPairingCodeDoc(incoming())
+        && incoming().parentUid == request.auth.uid
+        && incoming().claimed == false
+        && incoming().createdAt <= request.time
+        && incoming().updatedAt <= request.time
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(15, 'm');
+
+      allow update: if isNonChildUser()
+        && isValidPairingCode(code)
+        && incoming().keys().hasAll([
+          'parentUid',
+          'claimed',
+          'claimedByUid',
+          'claimedDeviceId',
+          'claimedAt',
+          'expiresAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'parentUid',
+          'claimed',
+          'claimedByUid',
+          'claimedDeviceId',
+          'claimedAt',
+          'expiresAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidPairingCodeDoc(incoming())
+        && existing().claimed == false
+        && incoming().claimed == true
+        && existing().expiresAt > request.time
+        && incoming().parentUid == existing().parentUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().expiresAt == existing().expiresAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'claimed',
+          'claimedByUid',
+          'claimedDeviceId',
+          'claimedAt',
+          'updatedAt'
+        ])
+        && incoming().claimedByUid == request.auth.uid
+        && incoming().claimedAt <= request.time
+        && incoming().updatedAt <= request.time;
+
+      allow delete: if isNonChildUser()
+        && isValidPairingCode(code)
+        && existing().parentUid == request.auth.uid;
+    }
+
+    // sessions/{sessionId}: Parent full access; linked Child can read/list own sessions and update
+    // consent/phase/mute/elapsedSeconds on non-ENDED sessions.
+    match /sessions/{sessionId} {
+      allow get: if (isNonChildUser() && isValidId(sessionId) && existing().parentUid == request.auth.uid)
+        || (isValidId(sessionId) && isLinkedChildSession());
+
+      allow list: if (isNonChildUser() && existing().parentUid == request.auth.uid)
+        || isLinkedChildSession();
+
+      allow create: if isNonChildUser()
+        && isValidId(sessionId)
+        && incoming().keys().hasAll(sessionKeys())
+        && incoming().keys().hasOnly(sessionKeys())
+        && isValidSession(incoming())
+        && incoming().parentUid == request.auth.uid
+        && incoming().createdAt <= request.time
+        && incoming().updatedAt <= request.time
+        && exists(/databases/$(database)/documents/devices/$(incoming().deviceId))
+        && get(/databases/$(database)/documents/devices/$(incoming().deviceId)).data.parentUid == request.auth.uid;
+
+      allow update: if (isNonChildUser()
+          && isValidId(sessionId)
+          && existing().parentUid == request.auth.uid
+          && incoming().keys().hasAll(sessionKeys())
+          && incoming().keys().hasOnly(sessionKeys())
+          && isValidSession(incoming())
+          && existing().phase != 'ENDED'
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'phase',
+            'consentApproved',
+            'muted',
+            'cameraLens',
+            'elapsedSeconds',
+            'updatedAt'
+          ])
+          && incoming().parentUid == existing().parentUid
+          && incoming().deviceId == existing().deviceId
+          && incoming().deviceName == existing().deviceName
+          && incoming().type == existing().type
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt <= request.time)
+        || (isValidId(sessionId) && isLinkedChildSession() && isValidChildSessionUpdate());
+
+      allow delete: if isNonChildUser()
+        && isValidId(sessionId)
+        && existing().parentUid == request.auth.uid;
+    }
+
+    // Server-only internal collections used exclusively by Admin SDK Cloud Functions & rules helpers.
+    match /_child_sessions/{deviceId} {
+      allow read, write: if false;
+    }
+
+    match /_pairing_rate_limits/{key} {
+      allow read, write: if false;
+    }
+  }
+}

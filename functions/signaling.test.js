@@ -1,0 +1,250 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+
+const { createPairingHandlers } = require("./handlers");
+const { createPairingHttpServer } = require("./server");
+const { createSignalingHandlers } = require("./signaling");
+const {
+  COLLECTION_CHILD_SESSIONS,
+  COLLECTION_DEVICES,
+  DATABASE_ID,
+  deriveChildUid,
+} = require("./validation");
+
+function httpJson(port, { method = "GET", path = "/", token = null, body = null }) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null ? null : Buffer.from(JSON.stringify(body), "utf8");
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (payload) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = payload.length;
+    }
+    const req = http.request({ host: "127.0.0.1", port, method, path, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve({ status: res.statusCode, json: text ? JSON.parse(text) : null });
+      });
+    });
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function createFixture() {
+  const deviceId = "device_child_001";
+  const parentUid = "parent_owner_1";
+  const otherParentUid = "parent_other_2";
+  const linkSessionId = "0123456789abcdef0123456789abcdef";
+  const childUid = deriveChildUid(deviceId);
+
+  const devices = new Map([[deviceId, { parentUid }]]);
+  const childSessions = new Map([[deviceId, { activeSessionId: linkSessionId, parentUid }]]);
+
+  const db = {
+    collection(name) {
+      const map = name === COLLECTION_DEVICES ? devices : childSessions;
+      return {
+        doc(id) {
+          return {
+            async get() {
+              const data = map.get(id);
+              return { exists: Boolean(data), data: () => (data ? { ...data } : undefined) };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const tokens = new Map([
+    ["parent_tok", { uid: parentUid }],
+    ["other_parent_tok", { uid: otherParentUid }],
+    ["child_tok", { uid: childUid, role: "child", deviceId, parentUid, linkSessionId }],
+    ["stale_child_tok", { uid: childUid, role: "child", deviceId, parentUid, linkSessionId: "ffffffffffffffffffffffffffffffff" }],
+  ]);
+
+  const authClient = {
+    async verifyIdToken(tok) {
+      const data = tokens.get(tok);
+      if (!data) throw new Error("invalid");
+      return data;
+    },
+  };
+
+  const signalingHandlers = createSignalingHandlers({
+    getDb: () => db,
+    getAuthClient: () => authClient,
+    databaseId: DATABASE_ID,
+  });
+
+  const server = createPairingHttpServer({
+    handlers: createPairingHandlers({ getDb: () => db, getAuthClient: () => authClient, FieldValue: {}, logger: { warn() {}, error() {} } }),
+    signalingHandlers,
+  });
+
+  return { server, deviceId };
+}
+
+test("WebRTC signaling enforces explicit consent, blocks unauthorized access, exchanges SDP/ICE, and wipes on reject/stop", async () => {
+  const { server, deviceId } = createFixture();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  try {
+    // /health advertises signaling enabled
+    const health = await httpJson(port, { path: "/health" });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.signaling, "enabled");
+
+    // Cross-parent and child cannot initiate requests
+    assert.equal(
+      (await httpJson(port, { method: "POST", path: "/webrtc/session/request", token: "other_parent_tok", body: { deviceId } })).status,
+      403
+    );
+    assert.equal(
+      (await httpJson(port, { method: "POST", path: "/webrtc/session/request", token: "child_tok", body: { deviceId } })).status,
+      403
+    );
+    assert.equal(
+      (await httpJson(port, { path: `/webrtc/session/poll?deviceId=${deviceId}`, token: "stale_child_tok" })).status,
+      403
+    );
+
+    // Parent requests live session
+    const reqRes = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/request",
+      token: "parent_tok",
+      body: { deviceId, parentName: "Mom", cameraEnabled: true, audioEnabled: true, cameraLens: "FRONT" },
+    });
+    assert.equal(reqRes.status, 200);
+    const sessionId = reqRes.json.session.sessionId;
+    assert.equal(reqRes.json.session.phase, "REQUESTING");
+    assert.equal(reqRes.json.session.consentApproved, false);
+
+    // Child cannot send SDP answer or ICE before approving consent
+    const blockedAnswer = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/answer",
+      token: "child_tok",
+      body: { deviceId, sessionId, type: "answer", sdp: "v=0 answer" },
+    });
+    assert.equal(blockedAnswer.status, 403);
+    assert.equal(blockedAnswer.json.code, "CONSENT_REQUIRED");
+
+    const blockedIce = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/ice",
+      token: "child_tok",
+      body: { deviceId, sessionId, candidate: { sdpMid: "0", sdpMLineIndex: 0, sdp: "candidate:1" } },
+    });
+    assert.equal(blockedIce.status, 403);
+
+    // Parent sends offer + ICE while awaiting consent
+    assert.equal(
+      (await httpJson(port, {
+        method: "POST",
+        path: "/webrtc/session/offer",
+        token: "parent_tok",
+        body: { deviceId, sessionId, type: "offer", sdp: "v=0 offer" },
+      })).status,
+      200
+    );
+    assert.equal(
+      (await httpJson(port, {
+        method: "POST",
+        path: "/webrtc/session/ice",
+        token: "parent_tok",
+        body: { deviceId, sessionId, candidate: { sdpMid: "0", sdpMLineIndex: 0, sdp: "candidate:parent1" } },
+      })).status,
+      200
+    );
+
+    // Child approves consent
+    const approveRes = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/respond",
+      token: "child_tok",
+      body: { deviceId, sessionId, action: "APPROVE" },
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.json.session.consentApproved, true);
+    assert.equal(approveRes.json.session.phase, "CONNECTING");
+    assert.equal(approveRes.json.session.offer.sdp, "v=0 offer");
+    assert.equal(approveRes.json.session.remoteCandidates.length, 1);
+
+    // Child sends answer + ICE
+    assert.equal(
+      (await httpJson(port, {
+        method: "POST",
+        path: "/webrtc/session/answer",
+        token: "child_tok",
+        body: { deviceId, sessionId, type: "answer", sdp: "v=0 answer" },
+      })).status,
+      200
+    );
+    assert.equal(
+      (await httpJson(port, {
+        method: "POST",
+        path: "/webrtc/session/ice",
+        token: "child_tok",
+        body: { deviceId, sessionId, candidate: { sdpMid: "0", sdpMLineIndex: 0, sdp: "candidate:child1" } },
+      })).status,
+      200
+    );
+
+    // Parent polls and receives answer + child ICE
+    const parentPoll = await httpJson(port, {
+      path: `/webrtc/session/poll?deviceId=${deviceId}&sessionId=${sessionId}&sinceIce=0`,
+      token: "parent_tok",
+    });
+    assert.equal(parentPoll.status, 200);
+    assert.equal(parentPoll.json.session.phase, "CONNECTED");
+    assert.equal(parentPoll.json.session.answer.sdp, "v=0 answer");
+    assert.equal(parentPoll.json.session.remoteCandidates[0].sdp, "candidate:child1");
+
+    // Child stops -> wipes SDP/ICE immediately
+    const stopRes = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/stop",
+      token: "child_tok",
+      body: { deviceId, sessionId },
+    });
+    assert.equal(stopRes.status, 200);
+
+    const afterStop = await httpJson(port, {
+      path: `/webrtc/session/poll?deviceId=${deviceId}&sessionId=${sessionId}`,
+      token: "parent_tok",
+    });
+    assert.equal(afterStop.json.session.phase, "ENDED");
+    assert.equal(afterStop.json.session.offer, null);
+    assert.equal(afterStop.json.session.answer, null);
+    assert.equal(afterStop.json.session.remoteCandidates.length, 0);
+
+    // Second request rejected by child -> wiped immediately
+    const req2 = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/request",
+      token: "parent_tok",
+      body: { deviceId, cameraEnabled: false, audioEnabled: true },
+    });
+    const rejectRes = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/respond",
+      token: "child_tok",
+      body: { deviceId, sessionId: req2.json.session.sessionId, action: "REJECT" },
+    });
+    assert.equal(rejectRes.status, 200);
+    assert.equal(rejectRes.json.session.phase, "ENDED");
+    assert.equal(rejectRes.json.session.endedReason, "CHILD_REJECTED");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

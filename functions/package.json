@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test validation.test.js server.test.js",
+    "test": "node --test validation.test.js server.test.js signaling.test.js",
     "deploy": "firebase deploy --only functions:mydreamchild-pairing --project gen-lang-client-0213029068"
   },
   "dependencies": {

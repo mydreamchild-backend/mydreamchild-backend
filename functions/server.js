@@ -5,6 +5,7 @@ const http = require("node:http");
 const { URL } = require("node:url");
 
 const { createPairingHandlers } = require("./handlers");
+const { MAX_SIGNALING_BODY_BYTES, createSignalingHandlers } = require("./signaling");
 const { DATABASE_ID, MAX_BODY_BYTES, PROJECT_ID, readSchemaConfig } = require("./validation");
 
 function createJsonLogger() {
@@ -173,12 +174,18 @@ function readBoundedJsonBody(nodeReq, maxBytes = MAX_BODY_BYTES) {
   });
 }
 
-function createPairingHttpServer({ handlers, config = readSchemaConfig(process.env), env = process.env }) {
+function createPairingHttpServer({
+  handlers,
+  signalingHandlers = null,
+  config = readSchemaConfig(process.env),
+  env = process.env,
+}) {
   const server = http.createServer(async (nodeReq, nodeRes) => {
     const res = createResponseAdapter(nodeRes);
+    let parsedUrl;
     let pathname = "/";
     try {
-      const parsedUrl = new URL(nodeReq.url || "/", "http://localhost");
+      parsedUrl = new URL(nodeReq.url || "/", "http://localhost");
       pathname = parsedUrl.pathname;
     } catch {
       res.status(400).json({ code: "INVALID_REQUEST", message: "Invalid request URL." });
@@ -195,16 +202,66 @@ function createPairingHttpServer({ handlers, config = readSchemaConfig(process.e
         service: "mydreamchild-pairing",
         projectId: PROJECT_ID,
         databaseId: config.databaseId || DATABASE_ID,
+        signaling: signalingHandlers ? "enabled" : "disabled",
       });
       return;
     }
 
-    const routeHandler =
-      pathname === "/claimPairingCode"
-        ? handlers.handleClaimPairingCode
-        : pathname === "/unlinkDevice"
-          ? handlers.handleUnlinkDevice
-          : null;
+    if (pathname === "/webrtc/session/poll" && signalingHandlers) {
+      if (nodeReq.method !== "GET") {
+        res.status(405).json({ code: "METHOD_NOT_ALLOWED", message: "Only GET requests are allowed." });
+        return;
+      }
+      const query = Object.fromEntries(parsedUrl.searchParams.entries());
+      try {
+        await signalingHandlers.handlePoll(
+          {
+            method: nodeReq.method,
+            headers: nodeReq.headers,
+            ip: resolveClientIpForServer(nodeReq, env),
+            query,
+          },
+          res
+        );
+      } catch {
+        if (!nodeRes.writableEnded) {
+          res.status(500).json({ code: "INTERNAL_ERROR", message: "Unexpected server error." });
+        }
+      }
+      return;
+    }
+
+    let routeHandler = null;
+    let bodyLimit = MAX_BODY_BYTES;
+    if (pathname === "/claimPairingCode") {
+      routeHandler = handlers.handleClaimPairingCode;
+    } else if (pathname === "/unlinkDevice") {
+      routeHandler = handlers.handleUnlinkDevice;
+    } else if (signalingHandlers) {
+      bodyLimit = MAX_SIGNALING_BODY_BYTES;
+      switch (pathname) {
+        case "/webrtc/session/request":
+          routeHandler = signalingHandlers.handleRequest;
+          break;
+        case "/webrtc/session/respond":
+          routeHandler = signalingHandlers.handleRespond;
+          break;
+        case "/webrtc/session/offer":
+          routeHandler = signalingHandlers.handleOffer;
+          break;
+        case "/webrtc/session/answer":
+          routeHandler = signalingHandlers.handleAnswer;
+          break;
+        case "/webrtc/session/ice":
+          routeHandler = signalingHandlers.handleIce;
+          break;
+        case "/webrtc/session/stop":
+          routeHandler = signalingHandlers.handleStop;
+          break;
+        default:
+          break;
+      }
+    }
 
     if (!routeHandler) {
       res.status(404).json({ code: "NOT_FOUND", message: "Endpoint not found." });
@@ -224,7 +281,7 @@ function createPairingHttpServer({ handlers, config = readSchemaConfig(process.e
 
     let parsedBody;
     try {
-      parsedBody = await readBoundedJsonBody(nodeReq, MAX_BODY_BYTES);
+      parsedBody = await readBoundedJsonBody(nodeReq, bodyLimit);
     } catch (bodyErr) {
       if (bodyErr && bodyErr.code === "PAYLOAD_TOO_LARGE") {
         res.set("Connection", "close");
@@ -280,8 +337,14 @@ function startServer() {
     FieldValue,
     logger,
   });
+  const signalingHandlers = createSignalingHandlers({
+    getDb: (databaseId) => getFirestore(firebaseApp, databaseId),
+    getAuthClient: () => getAuth(firebaseApp),
+    logger,
+    databaseId: config.databaseId || DATABASE_ID,
+  });
 
-  const server = createPairingHttpServer({ handlers, config, env: process.env });
+  const server = createPairingHttpServer({ handlers, signalingHandlers, config, env: process.env });
   const portRaw = Number.parseInt(String(process.env.PORT || "10000"), 10);
   const port = Number.isInteger(portRaw) && portRaw > 0 && portRaw <= 65535 ? portRaw : 10000;
 

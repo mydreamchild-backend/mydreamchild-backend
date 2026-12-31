@@ -38,9 +38,29 @@ function normalizeLens(raw) {
 
 function sanitizeSdp(raw) {
   if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || Buffer.byteLength(trimmed, "utf8") > MAX_SDP_BYTES) return null;
-  return trimmed;
+  let text = raw;
+  if (!text.includes("\n") && !text.includes("\r") && (text.includes("\\r\\n") || text.includes("\\n"))) {
+    text = text.replace(/\\r\\n/g, "\r\n").replace(/\\n/g, "\n");
+  }
+  const trimmedEdges = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  if (!trimmedEdges || trimmedEdges.toLowerCase() === "null" || !trimmedEdges.startsWith("v=0")) {
+    return null;
+  }
+  const normalized =
+    trimmedEdges.includes("\r") || trimmedEdges.includes("\n")
+      ? (() => {
+          const lines = trimmedEdges
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n")
+            .split("\n")
+            .map((line) => line.replace(/[ \t]+$/g, ""))
+            .filter((line) => line.length > 0);
+          if (lines.length === 0 || lines[0] !== "v=0") return null;
+          return `${lines.join("\r\n")}\r\n`;
+        })()
+      : trimmedEdges;
+  if (!normalized || Buffer.byteLength(normalized, "utf8") > MAX_SDP_BYTES) return null;
+  return normalized;
 }
 
 function sanitizeCandidate(raw) {
@@ -318,6 +338,8 @@ function createSignalingHandlers({
       return;
     }
     if (!sdp) {
+      const rawLen = typeof body.sdp === "string" ? Buffer.byteLength(body.sdp, "utf8") : 0;
+      logger.warn(`Rejected invalid Parent Offer SDP (sessionId=${sessionId || "missing"}, bytes=${rawLen})`);
       res.status(400).json({ code: "INVALID_REQUEST", message: "Valid SDP offer is required." });
       return;
     }
@@ -343,6 +365,8 @@ function createSignalingHandlers({
       return;
     }
     if (!sdp) {
+      const rawLen = typeof body.sdp === "string" ? Buffer.byteLength(body.sdp, "utf8") : 0;
+      logger.warn(`Rejected invalid Child Answer SDP (sessionId=${sessionId || "missing"}, bytes=${rawLen})`);
       res.status(400).json({ code: "INVALID_REQUEST", message: "Valid SDP answer is required." });
       return;
     }

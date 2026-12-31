@@ -248,3 +248,71 @@ test("WebRTC signaling enforces explicit consent, blocks unauthorized access, ex
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("WebRTC signaling normalizes multiline SDP CRLF endings and rejects null or non-v=0 SDP", async () => {
+  const { server, deviceId } = createFixture();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  try {
+    const reqRes = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/request",
+      token: "parent_tok",
+      body: { deviceId, cameraEnabled: true, audioEnabled: false },
+    });
+    assert.equal(reqRes.status, 200);
+    const sessionId = reqRes.json.session.sessionId;
+
+    for (const badSdp of [null, "", "   ", "null", "o=- 1 2 IN IP4 127.0.0.1\nm=video 9 RTP/AVP 96"]) {
+      const badOffer = await httpJson(port, {
+        method: "POST",
+        path: "/webrtc/session/offer",
+        token: "parent_tok",
+        body: { deviceId, sessionId, type: "offer", sdp: badSdp },
+      });
+      assert.equal(badOffer.status, 400);
+    }
+
+    const lfOffer = "v=0\no=- 1 2 IN IP4 127.0.0.1\ns=-\nt=0 0\nm=video 9 RTP/AVP 96";
+    const expectedOffer = `${lfOffer.replace(/\n/g, "\r\n")}\r\n`;
+    const okOffer = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/offer",
+      token: "parent_tok",
+      body: { deviceId, sessionId, type: "offer", sdp: lfOffer },
+    });
+    assert.equal(okOffer.status, 200);
+    assert.equal(okOffer.json.session.offer.sdp, expectedOffer);
+
+    const approveRes = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/respond",
+      token: "child_tok",
+      body: { deviceId, sessionId, action: "APPROVE" },
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.json.session.offer.sdp, expectedOffer);
+
+    const badAnswer = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/answer",
+      token: "child_tok",
+      body: { deviceId, sessionId, type: "answer", sdp: "null" },
+    });
+    assert.equal(badAnswer.status, 400);
+
+    const escapedAnswer = "v=0\\r\\no=- 3 2 IN IP4 127.0.0.1\\r\\ns=-\\r\\nt=0 0\\r\\nm=video 9 RTP/AVP 96";
+    const expectedAnswer = "v=0\r\no=- 3 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 RTP/AVP 96\r\n";
+    const okAnswer = await httpJson(port, {
+      method: "POST",
+      path: "/webrtc/session/answer",
+      token: "child_tok",
+      body: { deviceId, sessionId, type: "answer", sdp: escapedAnswer },
+    });
+    assert.equal(okAnswer.status, 200);
+    assert.equal(okAnswer.json.session.answer.sdp, expectedAnswer);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

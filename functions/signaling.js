@@ -31,9 +31,38 @@ function extractBearerToken(authHeader) {
   return match && match[1] ? match[1] : null;
 }
 
+const MAX_FCM_TOKEN_LENGTH = 4096;
+const MIN_FCM_TOKEN_LENGTH = 16;
+const FCM_DEAD_TOKEN_CODES = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+]);
+
 function normalizeLens(raw) {
   const upper = sanitizeText(raw, 16).toUpperCase();
   return upper === "REAR" ? "REAR" : "FRONT";
+}
+
+function parseStrictLens(raw) {
+  if (typeof raw !== "string") return null;
+  const upper = raw.trim().toUpperCase();
+  if (upper === "FRONT" || upper === "REAR") return upper;
+  return null;
+}
+
+function sanitizeFcmToken(raw) {
+  if (raw === null || raw === "") return "";
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (
+    trimmed.length < MIN_FCM_TOKEN_LENGTH ||
+    trimmed.length > MAX_FCM_TOKEN_LENGTH ||
+    /\s/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
 }
 
 function sanitizeSdp(raw) {
@@ -96,6 +125,7 @@ function serializeSessionForRole(session, role, sinceIce) {
     cameraEnabled: session.cameraEnabled,
     audioEnabled: session.audioEnabled,
     cameraLens: session.cameraLens,
+    cameraLensUpdatedAtMs: session.cameraLensUpdatedAtMs || session.updatedAtMs,
     endedReason: session.endedReason,
     offer: session.offer,
     answer: session.consentApproved ? session.answer : null,
@@ -119,6 +149,7 @@ function wipeSessionMedia(session, reason, nowMs) {
 function createSignalingHandlers({
   getDb,
   getAuthClient,
+  getMessagingClient = null,
   logger = { warn() {}, error() {} },
   now = () => Date.now(),
   databaseId = DATABASE_ID,
@@ -127,6 +158,92 @@ function createSignalingHandlers({
   const sessionsById = new Map();
   /** @type {Map<string, string>} */
   const latestSessionIdByDevice = new Map();
+  /** @type {Map<string, { token: string, parentUid: string, updatedAtMs: number }>} */
+  const pushTokensByDevice = new Map();
+
+  async function persistPushToken(deviceId, token, nowMs) {
+    try {
+      const ref = getDb(databaseId).collection(COLLECTION_CHILD_SESSIONS).doc(deviceId);
+      if (ref && typeof ref.set === "function") {
+        await ref.set(
+          {
+            fcmToken: token || null,
+            fcmTokenUpdatedAtMs: nowMs,
+          },
+          { merge: true }
+        );
+      }
+    } catch {
+      logger.warn(`Unable to persist push token state for deviceId=${deviceId}`);
+    }
+  }
+
+  async function resolvePushToken(deviceId, expectedParentUid) {
+    const cached = pushTokensByDevice.get(deviceId);
+    if (cached && cached.parentUid === expectedParentUid && cached.token) {
+      return cached.token;
+    }
+    try {
+      const snap = await getDb(databaseId).collection(COLLECTION_CHILD_SESSIONS).doc(deviceId).get();
+      const data = snap && snap.exists ? snap.data() : null;
+      if (
+        data &&
+        typeof data.fcmToken === "string" &&
+        data.fcmToken.length >= MIN_FCM_TOKEN_LENGTH &&
+        (!expectedParentUid || constantTimeEquals(data.parentUid || "", expectedParentUid))
+      ) {
+        pushTokensByDevice.set(deviceId, {
+          token: data.fcmToken,
+          parentUid: data.parentUid || expectedParentUid,
+          updatedAtMs: data.fcmTokenUpdatedAtMs || now(),
+        });
+        return data.fcmToken;
+      }
+    } catch {
+      logger.warn(`Unable to read stored push token for deviceId=${deviceId}`);
+    }
+    return null;
+  }
+
+  async function sendFcmDataPush(deviceId, expectedParentUid, data) {
+    if (typeof getMessagingClient !== "function") return;
+    let messaging;
+    try {
+      messaging = getMessagingClient();
+    } catch {
+      logger.warn("Firebase Messaging client unavailable; skipping push.");
+      return;
+    }
+    if (!messaging || typeof messaging.send !== "function") return;
+
+    const token = await resolvePushToken(deviceId, expectedParentUid);
+    if (!token) return;
+
+    const stringData = {};
+    for (const [k, v] of Object.entries(data)) {
+      stringData[k] = v === null || v === undefined ? "" : String(v);
+    }
+
+    try {
+      await messaging.send({
+        token,
+        data: stringData,
+        android: {
+          priority: "high",
+          ttl: 60 * 1000,
+        },
+      });
+    } catch (err) {
+      const code = err && typeof err.code === "string" ? err.code : "";
+      if (FCM_DEAD_TOKEN_CODES.has(code)) {
+        pushTokensByDevice.delete(deviceId);
+        await persistPushToken(deviceId, "", now());
+        logger.warn(`Cleared invalid FCM token for deviceId=${deviceId} (code=${code})`);
+      } else {
+        logger.warn(`FCM push failed for deviceId=${deviceId} (type=${stringData.type}, code=${code || "unknown"})`);
+      }
+    }
+  }
 
   function pruneExpired(nowMs) {
     for (const [id, session] of sessionsById.entries()) {
@@ -256,10 +373,12 @@ function createSignalingHandlers({
         : `sess_${crypto.randomBytes(12).toString("hex")}`;
 
     const prevId = latestSessionIdByDevice.get(deviceId);
+    let replacedSessionId = null;
     if (prevId && prevId !== sessionId) {
       const prev = sessionsById.get(prevId);
       if (prev && prev.phase !== "ENDED") {
         wipeSessionMedia(prev, "REPLACED", nowMs);
+        replacedSessionId = prev.sessionId;
       }
     }
 
@@ -273,6 +392,7 @@ function createSignalingHandlers({
       cameraEnabled,
       audioEnabled,
       cameraLens: normalizeLens(body.cameraLens),
+      cameraLensUpdatedAtMs: nowMs,
       endedReason: null,
       offer: null,
       answer: null,
@@ -282,6 +402,25 @@ function createSignalingHandlers({
     };
     sessionsById.set(sessionId, session);
     latestSessionIdByDevice.set(deviceId, sessionId);
+
+    if (replacedSessionId) {
+      await sendFcmDataPush(deviceId, caller.parentUid, {
+        type: "LIVE_CAMERA_CANCEL",
+        sessionId: replacedSessionId,
+        deviceId,
+        reason: "REPLACED",
+      });
+    }
+    await sendFcmDataPush(deviceId, caller.parentUid, {
+      type: "LIVE_CAMERA_REQUEST",
+      sessionId: session.sessionId,
+      deviceId: session.deviceId,
+      parentName: session.parentName || "",
+      cameraEnabled: session.cameraEnabled,
+      audioEnabled: session.audioEnabled,
+      cameraLens: session.cameraLens,
+      updatedAtMs: session.updatedAtMs,
+    });
 
     res.status(200).json({ session: serializeSessionForRole(session, "parent", 0) });
   }
@@ -308,6 +447,12 @@ function createSignalingHandlers({
     const nowMs = now();
     if (action === "REJECT") {
       wipeSessionMedia(session, "CHILD_REJECTED", nowMs);
+      await sendFcmDataPush(deviceId, caller.parentUid, {
+        type: "LIVE_CAMERA_CANCEL",
+        sessionId: session.sessionId,
+        deviceId,
+        reason: "CHILD_REJECTED",
+      });
       res.status(200).json({ session: serializeSessionForRole(session, "child", 0) });
       return;
     }
@@ -323,6 +468,12 @@ function createSignalingHandlers({
     session.consentApproved = true;
     session.phase = "CONNECTING";
     session.updatedAtMs = nowMs;
+    await sendFcmDataPush(deviceId, caller.parentUid, {
+      type: "LIVE_CAMERA_CANCEL",
+      sessionId: session.sessionId,
+      deviceId,
+      reason: "APPROVED",
+    });
     res.status(200).json({ session: serializeSessionForRole(session, "child", 0) });
   }
 
@@ -419,6 +570,82 @@ function createSignalingHandlers({
     res.status(200).json({ ok: true });
   }
 
+  async function handleCamera(req, res) {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const deviceId = sanitizeText(body.deviceId, 64);
+    const sessionId = sanitizeText(body.sessionId, 80);
+    const targetLens = parseStrictLens(body.cameraLens);
+    const caller = await authenticateCaller(req, res, deviceId);
+    if (!caller) return;
+    if (!targetLens) {
+      res.status(400).json({ code: "INVALID_REQUEST", message: "cameraLens must be FRONT or REAR." });
+      return;
+    }
+    const session = resolveSession(deviceId, sessionId);
+    if (!session || session.phase === "ENDED") {
+      res.status(404).json({ code: "SESSION_NOT_FOUND", message: "Active signaling session not found." });
+      return;
+    }
+    if (caller.role === "child" && !session.consentApproved) {
+      res.status(403).json({
+        code: "CONSENT_REQUIRED",
+        message: "Child must explicitly approve before updating camera lens.",
+      });
+      return;
+    }
+
+    if (session.cameraLens === targetLens) {
+      res.status(200).json({
+        ok: true,
+        changed: false,
+        session: serializeSessionForRole(session, caller.role, 0),
+      });
+      return;
+    }
+
+    const nowMs = now();
+    session.cameraLens = targetLens;
+    session.cameraLensUpdatedAtMs = nowMs;
+    session.updatedAtMs = nowMs;
+    res.status(200).json({
+      ok: true,
+      changed: true,
+      session: serializeSessionForRole(session, caller.role, 0),
+    });
+  }
+
+  async function handleRegisterPushToken(req, res) {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const deviceId = sanitizeText(body.deviceId, 64);
+    const caller = await authenticateCaller(req, res, deviceId);
+    if (!caller) return;
+    if (caller.role !== "child") {
+      res.status(403).json({ code: "FORBIDDEN", message: "Only child device may register push token." });
+      return;
+    }
+    if (!Object.prototype.hasOwnProperty.call(body, "fcmToken")) {
+      res.status(400).json({ code: "INVALID_REQUEST", message: "fcmToken field is required." });
+      return;
+    }
+    const token = sanitizeFcmToken(body.fcmToken);
+    if (token === null) {
+      res.status(400).json({ code: "INVALID_REQUEST", message: "Invalid fcmToken format." });
+      return;
+    }
+    const nowMs = now();
+    if (!token) {
+      pushTokensByDevice.delete(deviceId);
+    } else {
+      pushTokensByDevice.set(deviceId, {
+        token,
+        parentUid: caller.parentUid,
+        updatedAtMs: nowMs,
+      });
+    }
+    await persistPushToken(deviceId, token, nowMs);
+    res.status(200).json({ ok: true, registered: Boolean(token) });
+  }
+
   async function handleStop(req, res) {
     const body = req.body && typeof req.body === "object" ? req.body : {};
     const deviceId = sanitizeText(body.deviceId, 64);
@@ -430,6 +657,12 @@ function createSignalingHandlers({
     if (session) {
       const reason = caller.role === "child" ? "CHILD_STOPPED" : "PARENT_STOPPED";
       wipeSessionMedia(session, reason, now());
+      await sendFcmDataPush(deviceId, caller.parentUid, {
+        type: "LIVE_CAMERA_CANCEL",
+        sessionId: session.sessionId,
+        deviceId,
+        reason,
+      });
     }
     res.status(200).json({ ok: true });
   }
@@ -466,6 +699,8 @@ function createSignalingHandlers({
     handleOffer,
     handleAnswer,
     handleIce,
+    handleCamera,
+    handleRegisterPushToken,
     handleStop,
     handlePoll,
     MAX_SIGNALING_BODY_BYTES,

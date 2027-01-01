@@ -255,6 +255,12 @@ function createPairingHttpServer({
         case "/webrtc/session/ice":
           routeHandler = signalingHandlers.handleIce;
           break;
+        case "/webrtc/session/camera":
+          routeHandler = signalingHandlers.handleCamera;
+          break;
+        case "/webrtc/device/push-token":
+          routeHandler = signalingHandlers.handleRegisterPushToken;
+          break;
         case "/webrtc/session/stop":
           routeHandler = signalingHandlers.handleStop;
           break;
@@ -319,6 +325,7 @@ function startServer() {
   const { cert, getApps, initializeApp } = require("firebase-admin/app");
   const { getAuth } = require("firebase-admin/auth");
   const { FieldValue, getFirestore } = require("firebase-admin/firestore");
+  const { getMessaging } = require("firebase-admin/messaging");
 
   const logger = createJsonLogger();
   const serviceAccount = loadServiceAccountFromEnv(process.env);
@@ -340,6 +347,7 @@ function startServer() {
   const signalingHandlers = createSignalingHandlers({
     getDb: (databaseId) => getFirestore(firebaseApp, databaseId),
     getAuthClient: () => getAuth(firebaseApp),
+    getMessagingClient: () => getMessaging(firebaseApp),
     logger,
     databaseId: config.databaseId || DATABASE_ID,
   });
